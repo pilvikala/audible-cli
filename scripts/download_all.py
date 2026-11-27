@@ -148,13 +148,56 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def run_cli(args, cwd=None, env=None):
+def run_cli(args, cwd=None, env=None, watch_for=()):
+    """Run an audible-cli command.
+
+    With `watch_for`, stdout and stderr are merged, passed through to our
+    stdout as they arrive and scanned for those (byte string) markers; the
+    ones seen are returned in `result.seen`. Without it, both are inherited
+    untouched.
+    """
     command = [sys.executable, str(ENTRYPOINT), *args]
     full_env = os.environ.copy()
     full_env.setdefault("AUDIBLE_PLUGIN_DIR", str(PLUGIN_DIR))
     if env:
         full_env.update(env)
-    return subprocess.run(command, cwd=cwd or REPO_ROOT, env=full_env)
+
+    if not watch_for:
+        result = subprocess.run(command, cwd=cwd or REPO_ROOT, env=full_env)
+        result.seen = set()
+        return result
+
+    # Our own prints must come out before the output written past them below
+    sys.stdout.flush()
+    seen = set()
+    # Keep enough of the previous chunk that a marker split across two
+    # reads is still found.
+    keep = max(len(marker) for marker in watch_for) - 1
+    tail = b""
+    # Errors do not reliably end up on stderr (the download command's errors
+    # arrive on stdout), so both streams are merged and watched together.
+    with subprocess.Popen(
+        command,
+        cwd=cwd or REPO_ROOT,
+        env=full_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    ) as proc:
+        while chunk := os.read(proc.stdout.fileno(), 65536):
+            sys.stdout.buffer.write(chunk)
+            sys.stdout.buffer.flush()
+            window = tail + chunk
+            seen.update(m for m in watch_for if m in window)
+            tail = window[-keep:] if keep else b""
+        returncode = proc.wait()
+
+    result = subprocess.CompletedProcess(command, returncode)
+    result.seen = seen
+    return result
+
+
+# Errors that come back the same however often the download is repeated.
+PERMANENT_ERRORS = (b"License not granted to customer",)
 
 
 def run_cli_with_retries(args, cwd, retries, delay, label):
@@ -162,11 +205,17 @@ def run_cli_with_retries(args, cwd, retries, delay, label):
     connection). Already-downloaded files are detected and skipped by
     audible-cli itself, and partial downloads are resumed where the source
     supports it, so re-running the same command picks up where it left off.
+    A failure that shows one of PERMANENT_ERRORS is not retried.
     """
     attempt = 1
     while True:
-        result = run_cli(args, cwd=cwd)
+        result = run_cli(args, cwd=cwd, watch_for=PERMANENT_ERRORS)
         if result.returncode == 0:
+            return result
+
+        if result.seen:
+            reasons = ", ".join(sorted(m.decode() for m in result.seen))
+            print(f"{label} failed ({reasons}), not retrying.", file=sys.stderr)
             return result
 
         if attempt >= retries:
